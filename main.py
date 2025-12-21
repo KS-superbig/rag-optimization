@@ -156,14 +156,31 @@ class RecipeRAGSystem:
             print("🤖 智能分析查询...")
             rewritten_query = self.generation_module.query_rewrite(question)
         
+        # -- Query Sanitization (轻量过滤无用查询) --
+        def _sanitize_query(raw_q: str) -> str:
+            import re
+            # 提取中文字符数量
+            chinese_chars = re.findall(r"[\u4e00-\u9fff]", raw_q)
+            if len(chinese_chars) < 4:
+                return "INVALID_QUERY"
+            # 去掉客套词
+            cleaned = re.sub(r"^(请问|帮我|请帮我|麻烦|希望|想请教|请) *", "", raw_q).strip()
+            if not re.search(r"[\u4e00-\u9fff]", cleaned):
+                return "INVALID_QUERY"
+            return cleaned
+
+        sanitized_query = _sanitize_query(rewritten_query)
+        if sanitized_query == "INVALID_QUERY":
+            return "抱歉，未检索到有用信息，请尝试更具体的菜名或关键词。"
+
         # 3. 检索相关子块（自动应用元数据过滤）
         print("🔍 检索相关文档...")
         filters = self._extract_filters_from_query(question)
         if filters:
             print(f"应用过滤条件: {filters}")
-            relevant_chunks = self.retrieval_module.metadata_filtered_search(rewritten_query, filters, top_k=self.config.top_k)
+            relevant_chunks = self.retrieval_module.metadata_filtered_search(sanitized_query, filters, top_k=self.config.top_k)
         else:
-            relevant_chunks = self.retrieval_module.hybrid_search(rewritten_query, top_k=self.config.top_k)
+            relevant_chunks = self.retrieval_module.hybrid_search(sanitized_query, top_k=self.config.top_k)
 
         # 显示检索到的子块信息
         if relevant_chunks:

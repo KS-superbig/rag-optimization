@@ -34,18 +34,17 @@ class RetrievalConfig:
     score_threshold: Optional[float] = None
 
 
+from rag_modules.startup import load_cross_encoder
+
 class CrossEncoderReranker:
     """Cross-Encoder 重排器"""
     
     def __init__(self, model_name: str = "BAAI/bge-reranker-v2-m3"):
-        """
-        初始化 Cross-Encoder
-        
-        Args:
-            model_name: HuggingFace 模型名称
-        """
         self.model_name = model_name
-        self._model = None
+        # 单例加载
+        self._model, self._device = load_cross_encoder(model_name)  # type: ignore
+        if self._model is None:
+            logger.warning("Cross-Encoder 未启用（使用 MMR/embedding score 作为后备）")
         
     @property
     def model(self):
@@ -66,10 +65,10 @@ class CrossEncoderReranker:
         return self._model
     
     def rerank(
-        self, 
-        query: str, 
-        documents: List[Document], 
-        top_k: int = 5
+        self,
+        query: str,
+        documents: List[Document],
+        top_k: int = 5,
     ) -> List[Document]:
         """
         使用 Cross-Encoder 对文档进行重排
@@ -84,6 +83,12 @@ class CrossEncoderReranker:
         """
         if not documents:
             return []
+        # 限制 rerank 文档数，避免性能问题
+        documents = documents[: min(len(documents), 10)]  # top_k<=10 for rerank
+
+        # 如果模型不可用直接返回截断列表
+        if self._model is None:
+            return documents[:top_k]
         
         try:
             # 构建 query-document 对
@@ -235,6 +240,8 @@ class RetrievalOptimizationModule:
                     if doc.metadata.get('reranker_score', 1.0) >= self.config.score_threshold
                 ]
             
+            # 缓存最后一次检索结果供外部引用
+            self.last_retrieved_docs = final_docs  # type: ignore[attr-defined]
             return final_docs
             
         except Exception as e:

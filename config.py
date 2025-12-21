@@ -10,7 +10,7 @@ class RAGConfig:
     """RAG系统配置类"""
 
     # 路径配置
-    data_path: str = "./data/cook"  # 数据文件夹路径
+    data_path: str = "./data/C8/cook"  # 数据文件夹路径
     index_save_path: str = "./vector_index"
 
     # 模型配置
