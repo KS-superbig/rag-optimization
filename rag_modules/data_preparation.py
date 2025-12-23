@@ -312,7 +312,12 @@ class DataPreparationModule:
         
         logger.info(f"元数据已导出到: {output_path}")
 
-    def get_parent_documents(self, child_chunks: List[Document]) -> List[Document]:
+    def get_parent_documents(
+        self,
+        child_chunks: List[Document],
+        max_parents: int = 3,
+        max_chunks_per_parent: int = 3,
+    ) -> List[Document]:
         """
         根据子块获取对应的父文档（智能去重）
 
@@ -322,40 +327,77 @@ class DataPreparationModule:
         Returns:
             对应的父文档列表（去重，按相关性排序）
         """
+        if not child_chunks:
+            return []
+
         # 统计每个父文档被匹配的次数（相关性指标）
         parent_relevance = {}
         parent_docs_map = {}
+        chunks_by_parent: dict[str, List[Document]] = {}
+
+        # 预构建 dish_name 到父文档的索引，作为兜底
+        dish_index = {}
+        for doc in self.documents:
+            dish = doc.metadata.get("dish_name")
+            if dish and dish not in dish_index:
+                dish_index[dish] = doc
 
         # 收集所有相关的父文档ID和相关性分数
         for chunk in child_chunks:
             parent_id = chunk.metadata.get("parent_id")
-            if parent_id:
-                # 增加相关性计数
-                parent_relevance[parent_id] = parent_relevance.get(parent_id, 0) + 1
 
-                # 缓存父文档（避免重复查找）
+            # 若缺失 parent_id（老索引或外部文档），用 dish_name 兜底
+            if not parent_id:
+                dish_name = chunk.metadata.get("dish_name")
+                fallback_doc = dish_index.get(dish_name)
+                if fallback_doc:
+                    parent_id = fallback_doc.metadata.get("parent_id") or f"fallback::{dish_name}"
+
+            if not parent_id:
+                continue
+
+            parent_relevance[parent_id] = parent_relevance.get(parent_id, 0) + 1
+
+            if parent_id not in parent_docs_map:
+                for doc in self.documents:
+                    if doc.metadata.get("parent_id") == parent_id:
+                        parent_docs_map[parent_id] = doc
+                        break
                 if parent_id not in parent_docs_map:
-                    for doc in self.documents:
-                        if doc.metadata.get("parent_id") == parent_id:
-                            parent_docs_map[parent_id] = doc
-                            break
+                    # 兜底：如果还找不到，用 dish_index
+                    dish_name = chunk.metadata.get("dish_name")
+                    if dish_name and dish_name in dish_index:
+                        parent_docs_map[parent_id] = dish_index[dish_name]
 
-        # 按相关性排序（匹配次数多的排在前面）
-        sorted_parent_ids = sorted(parent_relevance.keys(),
-                                 key=lambda x: parent_relevance[x],
-                                 reverse=True)
+            # 收集子块，按 reranker_score / rrf_score 排序截断
+            chunks_by_parent.setdefault(parent_id, []).append(chunk)
 
-        # 构建去重后的父文档列表
+        # 按相关性排序（匹配次数多的排在前面），最多返回 max_parents
+        sorted_parent_ids = sorted(
+            parent_relevance.keys(),
+            key=lambda x: parent_relevance[x],
+            reverse=True
+        )[:max_parents]
+
+        # 构建去重后的父文档列表，并携带最相关子块
         parent_docs = []
         for parent_id in sorted_parent_ids:
             if parent_id in parent_docs_map:
-                parent_docs.append(parent_docs_map[parent_id])
+                doc = parent_docs_map[parent_id]
+                # 排序并截取子块，供上层构造上下文时使用
+                top_chunks = sorted(
+                    chunks_by_parent.get(parent_id, []),
+                    key=lambda c: c.metadata.get("reranker_score", c.metadata.get("rrf_score", 0)),
+                    reverse=True
+                )[:max_chunks_per_parent]
+                doc.metadata["top_chunks"] = top_chunks
+                parent_docs.append(doc)
 
         # 收集父文档名称和相关性信息用于日志
         parent_info = []
         for doc in parent_docs:
             dish_name = doc.metadata.get('dish_name', '未知菜品')
-            parent_id = doc.metadata.get('parent_id')
+            parent_id = doc.metadata.get('parent_id') or 'fallback'
             relevance_count = parent_relevance.get(parent_id, 0)
             parent_info.append(f"{dish_name}({relevance_count}块)")
 

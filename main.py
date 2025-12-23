@@ -46,9 +46,14 @@ class RecipeRAGSystem:
         self.retrieval_module = None
         self.generation_module = None
 
-        # 检查数据路径
-        if not Path(self.config.data_path).exists():
-            raise FileNotFoundError(f"数据路径不存在: {self.config.data_path}")
+        # 处理相对数据路径，锚定到项目根目录
+        data_path = Path(self.config.data_path)
+        if not data_path.is_absolute():
+            project_root = Path(__file__).resolve().parents[2]  # all-in-rag/
+            data_path = project_root / data_path
+        if not data_path.exists():
+            raise FileNotFoundError(f"数据路径不存在: {data_path}")
+        self.config.data_path = str(data_path)
 
         # 检查API密钥
         if not os.getenv("DEEPSEEK_API_KEY"):
@@ -86,31 +91,48 @@ class RecipeRAGSystem:
         # 1. 尝试加载已保存的索引
         vectorstore = self.index_module.load_index()
 
+        # 2. 加载文档和分块（无论索引是否存在，都以最新数据为准）
+        print("加载食谱文档...")
+        self.data_module.load_documents()
+        print("进行文本分块...")
+        chunks = self.data_module.chunk_documents()
+
+        def _has_minimal_metadata(docs: list) -> bool:
+            """检查 chunk 元数据是否齐全，缺失则要求重建索引。"""
+            required = {"parent_id", "dish_name", "doc_type"}
+            for d in docs:
+                if not required.issubset(set(d.metadata.keys())):
+                    return False
+            return True
+
+        # 3. 判断索引是否需要重建（数据有增删或元数据缺失时自动重建）
+        needs_rebuild = vectorstore is None
         if vectorstore is not None:
-            print("✅ 成功加载已保存的向量索引！")
-            # 仍需要加载文档和分块用于检索模块
-            print("加载食谱文档...")
-            self.data_module.load_documents()
-            print("进行文本分块...")
-            chunks = self.data_module.chunk_documents()
-        else:
-            print("未找到已保存的索引，开始构建新索引...")
+            index_count = getattr(getattr(self.index_module.vectorstore, "index", None), "ntotal", None)
+            chunk_count = len(chunks)
+            metadata_ok = _has_minimal_metadata(chunks)
+            if index_count is None or index_count != chunk_count or not metadata_ok:
+                needs_rebuild = True
+                logger.warning(
+                    "检测到索引需重建: index_count=%s, chunk_count=%s, metadata_ok=%s",
+                    index_count,
+                    chunk_count,
+                    metadata_ok,
+                )
 
-            # 2. 加载文档
-            print("加载食谱文档...")
-            self.data_module.load_documents()
+        if needs_rebuild:
+            if vectorstore is None:
+                print("未找到已保存的索引，开始构建新索引...")
+            else:
+                print("检测到索引与数据不一致，正在重建索引...")
 
-            # 3. 文本分块
-            print("进行文本分块...")
-            chunks = self.data_module.chunk_documents()
-
-            # 4. 构建向量索引
             print("构建向量索引...")
             vectorstore = self.index_module.build_vector_index(chunks)
 
-            # 5. 保存索引
             print("保存向量索引...")
             self.index_module.save_index()
+        else:
+            print("✅ 成功加载已保存的向量索引！")
 
         # 6. 初始化检索优化模块
         print("初始化检索优化...")
@@ -209,7 +231,11 @@ class RecipeRAGSystem:
         if route_type == 'list':
             # 列表查询：直接返回菜品名称列表
             print("📋 生成菜品列表...")
-            relevant_docs = self.data_module.get_parent_documents(relevant_chunks)
+            relevant_docs = self.data_module.get_parent_documents(
+                relevant_chunks,
+                max_parents=3,
+                max_chunks_per_parent=3,
+            )
 
             # 显示找到的文档名称
             doc_names = []

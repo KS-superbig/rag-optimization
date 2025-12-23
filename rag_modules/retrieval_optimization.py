@@ -19,15 +19,18 @@ class RetrievalConfig:
     """检索配置类"""
     # 基础检索参数
     vector_top_k: int = 25
-    bm25_top_k: int = 25
+    bm25_top_k: int = 15
+    enable_bm25: bool = True
+    bm25_weight: float = 0.3  # 下调 BM25 对 RRF 的贡献，降低噪声
     final_top_k: int = 5
     
     # RRF参数
     rrf_k: int = 60
     
     # Cross-Encoder配置
+    # 默认使用本地已存在的 sentence-transformers 多语言模型，避免额外下载大模型
     enable_reranker: bool = True
-    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     reranker_top_k: int = 5
     
     # 分数阈值
@@ -52,8 +55,19 @@ class CrossEncoderReranker:
         if self._model is None:
             try:
                 from sentence_transformers import CrossEncoder
-                logger.info(f"正在加载 Cross-Encoder 模型: {self.model_name}")
-                self._model = CrossEncoder(self.model_name)
+                import os
+
+                local_model_or_path = os.getenv("RERANKER_MODEL_PATH", "").strip() or self.model_name
+                logger.info(
+                    "正在懒加载 Cross-Encoder 模型: %s (local_files_only=%s)",
+                    local_model_or_path,
+                    True,
+                )
+                # 与 startup.load_cross_encoder 保持一致：强制只用本地缓存 / 路径
+                self._model = CrossEncoder(
+                    local_model_or_path,
+                    local_files_only=True,
+                )
                 logger.info("Cross-Encoder 模型加载完成")
             except ImportError:
                 raise ImportError(
@@ -100,15 +114,18 @@ class CrossEncoderReranker:
             # 将分数与文档配对并排序
             doc_score_pairs = list(zip(documents, scores))
             doc_score_pairs.sort(key=lambda x: x[1], reverse=True)
-            
-            # 添加分数到元数据并返回 top_k
+
+            # 动态阈值：保留接近最高分的文档，避免只剩一个候选
+            max_score = doc_score_pairs[0][1] if doc_score_pairs else 0
             reranked_docs = []
-            for doc, score in doc_score_pairs[:top_k]:
+            for doc, score in doc_score_pairs:
                 doc.metadata['reranker_score'] = float(score)
-                reranked_docs.append(doc)
-                logger.debug(f"Reranker - 文档: {doc.page_content[:50]}... 分数: {score:.4f}")
-            
-            logger.info(f"Cross-Encoder 重排完成: {len(documents)} -> {len(reranked_docs)} 文档")
+                if score >= max_score - 0.05:  # 允许分数接近的候选进入
+                    reranked_docs.append(doc)
+                if len(reranked_docs) >= top_k:
+                    break
+
+            logger.info(f"Cross-Encoder 重排完成: {len(documents)} -> {len(reranked_docs)} 文档 (max_score={max_score:.4f})")
             return reranked_docs
             
         except Exception as e:
@@ -160,14 +177,17 @@ class RetrievalOptimizationModule:
             search_kwargs={"k": self.config.vector_top_k}
         )
 
-        self.bm25_retriever = BM25Retriever.from_documents(
-            self.chunks,
-            k=self.config.bm25_top_k
-        )
+        if self.config.enable_bm25:
+            self.bm25_retriever = BM25Retriever.from_documents(
+                self.chunks,
+                k=self.config.bm25_top_k
+            )
+        else:
+            self.bm25_retriever = None
 
         logger.info(
             f"检索器设置完成 (Vector Top-K: {self.config.vector_top_k}, "
-            f"BM25 Top-K: {self.config.bm25_top_k})"
+            f"BM25 Top-K: {self.config.bm25_top_k if self.config.enable_bm25 else 0})"
         )
 
     def hybrid_search(
@@ -216,9 +236,21 @@ class RetrievalOptimizationModule:
             all_vector_docs = []
             all_bm25_docs = []
             
+            def _strip_generic(raw_q: str) -> str:
+                import re
+                generic = ["怎么做", "怎么制作", "制作方法", "做法", "步骤", "教程", "方法", "怎么", "制作"]
+                cleaned = raw_q
+                for g in generic:
+                    cleaned = cleaned.replace(g, "")
+                cleaned = re.sub(r"[，。,.!?！？]", " ", cleaned)
+                return cleaned.strip() or raw_q
+
             for q in queries:
                 vector_docs = self.vector_retriever.invoke(q)
-                bm25_docs = self.bm25_retriever.invoke(q)
+                bm25_docs = []
+                if self.bm25_retriever is not None:
+                    bm25_q = _strip_generic(q)
+                    bm25_docs = self.bm25_retriever.invoke(bm25_q)
                 all_vector_docs.extend(vector_docs)
                 all_bm25_docs.extend(bm25_docs)
             
@@ -227,7 +259,7 @@ class RetrievalOptimizationModule:
             
             # Step 3: Cross-Encoder Reranking (可选)
             if use_reranker:
-                candidates = rrf_docs[:max(50, top_k * 10)]
+                candidates = rrf_docs[:max(80, top_k * 20)]
                 # 使用第一个查询（原始查询）进行重排
                 final_docs = self.reranker.rerank(queries[0], candidates, top_k=top_k)
             else:
@@ -239,6 +271,31 @@ class RetrievalOptimizationModule:
                     doc for doc in final_docs 
                     if doc.metadata.get('reranker_score', 1.0) >= self.config.score_threshold
                 ]
+
+            # ---------------- 菜名优先重排 ----------------
+            # 为了解决“检索到的全部是其他菜（如鸡蛋羹），而没把目标菜（如柠檬水）送进 Context”的问题，
+            # 这里在最终返回前增加一道极轻量的基于 dish_name/title 的重排：
+            # - 若有文档的 dish_name/title 文本中包含原始查询中的核心短语（例如“柠檬水”），则这些文档优先排在最前面。
+            # - 仅在存在命中时生效，不改变原本的相对排序。
+            if final_docs:
+                raw_q = queries[0]
+                core = raw_q.strip()
+                # 简单抽取 2~8 个连续中文作为核心菜名/饮品名
+                import re as _re_core
+                m = _re_core.search(r"([\u4e00-\u9fa5]{2,8})", core)
+                if m:
+                    core_phrase = m.group(1)
+                    hit_docs = []
+                    other_docs = []
+                    for d in final_docs:
+                        name = d.metadata.get("dish_name") or d.metadata.get("title") or ""
+                        if core_phrase and core_phrase in name:
+                            hit_docs.append(d)
+                        else:
+                            other_docs.append(d)
+                    if hit_docs:
+                        final_docs = hit_docs + other_docs
+                        final_docs = final_docs[:top_k]
             
             # 缓存最后一次检索结果供外部引用
             self.last_retrieved_docs = final_docs  # type: ignore[attr-defined]
@@ -341,10 +398,12 @@ class RetrievalOptimizationModule:
             rrf_score = 1.0 / (k + rank + 1)
             doc_scores[doc_id] = doc_scores.get(doc_id, 0) + rrf_score
 
+        # 下调 BM25 对融合分数的贡献，减少噪声干扰
+        bm25_weight = getattr(self.config, "bm25_weight", 0.3)
         for rank, doc in enumerate(bm25_docs):
             doc_id = hash(doc.page_content)
             doc_objects[doc_id] = doc
-            rrf_score = 1.0 / (k + rank + 1)
+            rrf_score = (1.0 / (k + rank + 1)) * bm25_weight
             doc_scores[doc_id] = doc_scores.get(doc_id, 0) + rrf_score
 
         sorted_docs = sorted(doc_scores.items(), key=lambda x: x[1], reverse=True)

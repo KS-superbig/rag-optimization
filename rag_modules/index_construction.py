@@ -30,16 +30,31 @@ class IndexConstructionModule:
         self.setup_embeddings()
     
     def setup_embeddings(self):
-        """初始化嵌入模型"""
+        """初始化嵌入模型。
+
+        若首选模型下载失败（常见于离线或网络受限环境），会自动退回到本地可用的轻量模型，
+        并给出 WARNING 日志而不是直接抛出异常，以提升系统鲁棒性。"""
         logger.info(f"正在初始化嵌入模型: {self.model_name}")
         
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name=self.model_name,
-            model_kwargs={'device': 'cpu'},
-            encode_kwargs={'normalize_embeddings': True}
-        )
-        
-        logger.info("嵌入模型初始化完成")
+        # 优先尝试加载用户配置的模型
+        candidate_models = [self.model_name, "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"]
+        last_err: Exception | None = None
+        for m_name in candidate_models:
+            try:
+                self.embeddings = HuggingFaceEmbeddings(
+                    model_name=m_name,
+                    model_kwargs={"device": "cpu", "local_files_only": True},
+                    encode_kwargs={"normalize_embeddings": True},
+                )
+                logger.info("嵌入模型 %s 初始化完成", m_name)
+                return  # 成功则直接返回
+            except Exception as e:  # pylint: disable=broad-except
+                last_err = e
+                logger.warning("加载嵌入模型 %s 失败: %s", m_name, e)
+
+        # 如果所有候选模型都失败，抛出最后一个异常供上层感知
+        raise RuntimeError("无法加载任何嵌入模型，请检查网络或本地缓存") from last_err
+
     
     def build_vector_index(self, chunks: List[Document]) -> FAISS:
         """
